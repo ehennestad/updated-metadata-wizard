@@ -1391,13 +1391,17 @@ def linked_state_uuids(payload):
             if isinstance(link, dict) and link.get("@id")]
 
 
-class StaleKgIdError(Exception):
-    """A form entry names a KG instance (by the @id it was loaded with) that cannot be written."""
+class RefusedEntryError(Exception):
+    """A form entry that is not written because of the instance it names; the message says why and what to do."""
 
 
-# The KG instances this run has written by the @id of a form entry. Two form
-# entries with the same @id would write over each other.
+# The KG instances this run has chosen to write for a form entry. Two form
+# entries written to one instance would write over each other.
 _claimed_kg_ids = set()
+# The uuids of every kgId in the form (filled once the form is read, see
+# form_kg_ids). An entry without kgId is never written to one of these by its
+# lookup label: that instance belongs to the entry that was loaded from it.
+_reserved_kg_ids = set()
 
 
 def instance_for_entry(kg_id, lookup_label, type_name, linked_from=()):
@@ -1411,40 +1415,49 @@ def instance_for_entry(kg_id, lookup_label, type_name, linked_from=()):
     space the form loads them from. A state may live in another space when
     the instance in `linked_from` (the uuids of the states its subject,
     group, sample or collection links to now) already links to it.
-    Otherwise StaleKgIdError.
+    Otherwise RefusedEntryError.
 
     An entry without kg_id is the instance of `type_name` in the collab
-    space with the same lookupLabel, if there is one.
+    space with the same lookupLabel, if there is one, unless that instance
+    is another entry's (its kgId, or found by label for an earlier entry):
+    then RefusedEntryError.
 
     Raises KGLookupError when the KG could not be asked.
     """
     if kg_id:
         instance_uuid = uuid_of(kg_id)
         what = f"{type_name} '{lookup_label}' ({KG_PREFIX + instance_uuid})"
+        ask = "It was not written. Please ask your curator."
         if instance_uuid in _claimed_kg_ids:
-            raise StaleKgIdError(f"{what} is written by another entry of the form already")
+            raise RefusedEntryError(f"{what} is written by another entry of the form already. It was not written.")
         payload = get_instance(instance_uuid)
         if payload is None:
-            raise StaleKgIdError(f"{what} is no longer in the Knowledge Graph")
+            raise RefusedEntryError(f"{what} is no longer in the Knowledge Graph. {ask}")
         if T + type_name not in as_list(payload.get("@type")):
-            raise StaleKgIdError(f"{what} is not a {type_name} in the Knowledge Graph")
+            raise RefusedEntryError(f"{what} is not a {type_name} in the Knowledge Graph. {ask}")
         space = payload.get(_META_SPACE)
         if space != EXPECTED_SPACE and instance_uuid not in linked_from:
-            raise StaleKgIdError(f"{what} is in the space {space}, not in the space {EXPECTED_SPACE} of this dataset")
+            raise RefusedEntryError(
+                f"{what} is in the space {space}, not in the space {EXPECTED_SPACE} of this dataset. {ask}")
         _claimed_kg_ids.add(instance_uuid)
         return instance_uuid, payload
     existing_id = find_instance_by_label(lookup_label, type_name)
     if not existing_id:
         return None, None
     instance_uuid = uuid_of(existing_id)
+    if instance_uuid in _claimed_kg_ids or instance_uuid in _reserved_kg_ids:
+        raise RefusedEntryError(
+            f"{type_name} '{lookup_label}' has the same label as {KG_PREFIX + instance_uuid}, which another entry "
+            f"of the form is written to. It was not written. Please give it another name.")
+    _claimed_kg_ids.add(instance_uuid)
     return instance_uuid, (get_instance(instance_uuid) or {})
 
 
 def lookup_failed(type_name, lookup_label, error):
-    """The result entry for a form entry that was not written because the KG could not be asked or its @id is stale."""
-    if isinstance(error, StaleKgIdError):
+    """The result entry for a form entry that was not written because the KG could not be asked or refused it."""
+    if isinstance(error, RefusedEntryError):
         print(f"DEBUG not writing {type_name} '{lookup_label}': {error}", file=sys.stderr)
-        return {"error": f"{error}. It was not written. Please ask your curator.", "skipped": True}
+        return {"error": str(error), "skipped": True}
     print(
         f"DEBUG could not confirm whether {type_name} '{lookup_label}' already exists — "
         f"NOT creating, to avoid a duplicate: {error}", file=sys.stderr)
@@ -1494,13 +1507,13 @@ def post_or_patch(kg_id, local_uuid, node, lookup_label, type_name, linked_from=
 
     Returns (final_uuid, result_dict). final_uuid is None if the entry was
     not written: the existence check could not be confirmed (KGLookupError)
-    or its @id is stale (StaleKgIdError). The caller MUST treat that as
+    or the instance it names cannot be written by it (RefusedEntryError). The caller MUST treat that as
     "skip this item", never fall back to creating one anyway, since that's
     exactly how duplicates happened during the DNS outage.
     """
     try:
         target = instance_for_entry(kg_id, lookup_label, type_name, linked_from)
-    except (KGLookupError, StaleKgIdError) as e:
+    except (KGLookupError, RefusedEntryError) as e:
         return None, lookup_failed(type_name, lookup_label, e)
     return write_entry(target, local_uuid, node, bool(kg_id))
 
@@ -1748,6 +1761,64 @@ sample_id_to_kg_uuid = {}
 subject_id_to_states = {}
 
 
+def form_kg_ids(metadata):
+    """The uuids of every kgId in the form's subjectMetadata: entries, their states and members."""
+    found = set()
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if nonempty(node.get("kgId")):
+                found.add(uuid_of(node["kgId"]))
+            for key in ("states", "subjects", "samples", "groupState", "collectionState"):
+                walk(node.get(key))
+    for key in ("subjects", "subjectGroups", "tissueSamples", "tissueCollections"):
+        walk(metadata.get(key))
+    return found
+
+
+_reserved_kg_ids |= form_kg_ids(subject_metadata)
+
+# Specimens of the form that were not written although the KG instance they
+# stand for is known (their kgId, or the instance found by their label). The
+# dataset version keeps its link to them (see section 6).
+refused_specimens = []
+# True when a specimen was not written and its instance is not known: then
+# section 6 unlinks nothing from the dataset version.
+specimen_unknown_failure = False
+
+
+def refuse_specimen(instance_uuid):
+    global specimen_unknown_failure
+    if instance_uuid:
+        refused_specimens.append(instance_uuid)
+    else:
+        specimen_unknown_failure = True
+
+
+def refuse_members(entries):
+    """A group or collection that is not written: its members are not written either."""
+    for entry in entries or []:
+        refuse_specimen(uuid_of(entry["kgId"]) if nonempty(entry.get("kgId")) else None)
+
+
+# The KG instance of each entry written, so the form can take it over as the
+# entry's kgId (see applyWrittenIdentities in src/components/kgIdentity.js):
+# {"entry": local id, "kind", "kgId", "states": [{"entry": local state id or
+# None, "kgId", "lookupLabel"}]}
+written_entries = []
+
+
+def record_written(kind, entry, instance_uuid, states):
+    written_entries.append({
+        "entry": entry.get("id"), "kind": kind, "kgId": KG_PREFIX + instance_uuid,
+        "states": [{"entry": local_id, "kgId": KG_PREFIX + su, "lookupLabel": label}
+                   for local_id, su, label in states],
+    })
+
+
 def resolve_descended_state_uuid(subject_id, requested_state_id=None):
     """
     Given a wizard-local subject id and (optionally) a specific wizard-local
@@ -1811,8 +1882,9 @@ def write_subject(subject, group_uuid=None):
     kg_id = nonempty(subject.get("kgId"))
     try:
         target = instance_for_entry(kg_id, subject_id_str, "Subject")
-    except (KGLookupError, StaleKgIdError) as e:
+    except (KGLookupError, RefusedEntryError) as e:
         results.append({"subject": lookup_failed("Subject", subject_id_str, e)})
+        refuse_specimen(uuid_of(kg_id) if kg_id else None)
         return None
     payload = target[1]
 
@@ -1821,6 +1893,8 @@ def write_subject(subject, group_uuid=None):
         # couldn't confirm one of the states in the chain — already
         # reported; skip this subject rather than risk creating it
         # with a missing/broken state link
+        if target[0]:
+            refuse_specimen(target[0])
         return None
 
     state_entries_raw = subject.get("states") or [{}]
@@ -1832,6 +1906,8 @@ def write_subject(subject, group_uuid=None):
     results.append({"subject": subj_result})
     if "error" not in subj_result:
         report_unlinked(unlinked, subject.get("loadedStates"), "SubjectState", "subject", subject_id_str)
+        record_written("subject", subject, final_uuid, [
+            (state_entries_raw[idx].get("id"), su, built_states[idx][2]) for idx, su in enumerate(final_state_uuids)])
 
     specimen_list.append({"@id": KG_PREFIX + final_uuid})
     sample_id_to_kg_uuid[subject.get("id")] = KG_PREFIX + final_uuid
@@ -1863,10 +1939,12 @@ if subject_metadata.get("subjectGroups"):
         # KG (shows as "Not found" in the KG editor).
         try:
             group_target = instance_for_entry(group_kg_id, group_label, "SubjectGroup")
-        except (KGLookupError, StaleKgIdError) as e:
+        except (KGLookupError, RefusedEntryError) as e:
             print(f"DEBUG skipping SubjectGroup '{group_label}' entirely to avoid a duplicate or a "
                   f"broken isPartOf link: {e}", file=sys.stderr)
             results.append({"subjectGroup": lookup_failed("SubjectGroup", group_label, e)})
+            refuse_specimen(uuid_of(group_kg_id) if group_kg_id else None)
+            refuse_members(subjects)
             continue
 
         group_uuid = group_target[0] or str(uuid4())
@@ -1975,6 +2053,8 @@ if subject_metadata.get("subjectGroups"):
         results.append({"subjectGroup": group_result})
         if "error" not in group_result:
             report_unlinked(group_unlinked, group.get("loadedStates"), "SubjectGroupState", "subject group", group_label)
+            record_written("group", group, group_uuid,
+                           [(None, written_group_states[0], gs_label)] if written_group_states else [])
 
         specimen_list.append({"@id": KG_PREFIX + group_uuid})
         print(
@@ -2079,8 +2159,9 @@ def write_tissue_sample(sample, collection_uuid=None, first_descended_from=None)
     kg_id = nonempty(sample.get("kgId"))
     try:
         target = instance_for_entry(kg_id, sample_id_str, "TissueSample")
-    except (KGLookupError, StaleKgIdError) as e:
+    except (KGLookupError, RefusedEntryError) as e:
         results.append({"tissueSample": lookup_failed("TissueSample", sample_id_str, e)})
+        refuse_specimen(uuid_of(kg_id) if kg_id else None)
         return None
     payload = target[1]
 
@@ -2088,6 +2169,8 @@ def write_tissue_sample(sample, collection_uuid=None, first_descended_from=None)
         built_states, results, "TissueSampleState", "tissueSampleState", first_descended_from,
         linked_state_uuids(payload))
     if not final_state_uuids:
+        if target[0]:
+            refuse_specimen(target[0])
         return None  # couldn't confirm one of the states in the chain — already reported
 
     state_entries_raw = sample.get("states") or [{}]
@@ -2099,6 +2182,8 @@ def write_tissue_sample(sample, collection_uuid=None, first_descended_from=None)
     results.append({"tissueSample": s_result})
     if "error" not in s_result:
         report_unlinked(unlinked, sample.get("loadedStates"), "TissueSampleState", "tissue sample", sample_id_str)
+        record_written("tissueSample", sample, final_s_uuid, [
+            (state_entries_raw[idx].get("id"), su, built_states[idx][2]) for idx, su in enumerate(final_state_uuids)])
 
     specimen_list.append({"@id": KG_PREFIX + final_s_uuid})
     return final_s_uuid
@@ -2129,10 +2214,12 @@ for collection in subject_metadata.get("tissueCollections", []):
     # at whatever UUID the collection actually ends up with.
     try:
         coll_target = instance_for_entry(coll_kg_id, coll_id_str, "TissueSampleCollection")
-    except (KGLookupError, StaleKgIdError) as e:
+    except (KGLookupError, RefusedEntryError) as e:
         print(f"DEBUG skipping TissueSampleCollection '{coll_id_str}' entirely to avoid a duplicate "
               f"or a broken isPartOf link: {e}", file=sys.stderr)
         results.append({"tissueSampleCollection": lookup_failed("TissueSampleCollection", coll_id_str, e)})
+        refuse_specimen(uuid_of(coll_kg_id) if coll_kg_id else None)
+        refuse_members(collection.get("samples"))
         continue
 
     collection_uuid = coll_target[0] or str(uuid4())
@@ -2282,22 +2369,26 @@ for collection in subject_metadata.get("tissueCollections", []):
     if "error" not in coll_result:
         report_unlinked(coll_unlinked, collection.get("loadedStates"), "TissueSampleCollectionState",
                         "tissue sample collection", coll_id_str)
+        record_written("collection", collection, collection_uuid,
+                       [(None, written_collection_states[0], cs_label)] if written_collection_states else [])
 
     specimen_list.append({"@id": KG_PREFIX + collection_uuid})
     print(
         f"DEBUG posted TissueSampleCollection '{coll_id_str}' with {len(collection.get('samples', []))} samples", file=sys.stderr)
 
 # ── 6. attach all specimen to DatasetVersion ──────────────────────────────────
-# studiedSpecimen is replaced by the specimens of the form. The specimens it
-# linked to before and no longer does are listed in unlinked_report.
+# studiedSpecimen becomes the specimens the form wrote, plus the specimens it
+# links to now that the form has but could not write (refused_specimens): a
+# specimen that was not written keeps its link. When a specimen was not
+# written and its instance is not known, every current link is kept. The
+# specimens no longer linked are listed in unlinked_report. A form without
+# specimens leaves studiedSpecimen as it is.
 
 
-def specimens_unlinked_from_dsv(before_payload, after_links):
-    after = {uuid_of(link["@id"]) for link in after_links}
+def specimens_unlinked_from_dsv(before_uuids, after_uuids):
     report = []
-    for link in as_list((before_payload or {}).get(V + "studiedSpecimen")):
-        u = uuid_of(link.get("@id", "")) if isinstance(link, dict) else None
-        if not u or u in after:
+    for u in before_uuids:
+        if u in after_uuids:
             continue
         try:
             inst = get_instance(u) or {}
@@ -2309,19 +2400,44 @@ def specimens_unlinked_from_dsv(before_payload, after_links):
     return report
 
 
+def studied_specimen_links(before_uuids, written_uuids):
+    """The studiedSpecimen to write, and the current links kept for specimens that were not written."""
+    links = list(dict.fromkeys(written_uuids))
+    kept = [u for u in before_uuids if u not in links and (specimen_unknown_failure or u in refused_specimens)]
+    return links + kept, kept
+
+
 if specimen_list:
+    written_specimens = [uuid_of(link["@id"]) for link in specimen_list]
     try:
-        dsv_before = get_instance(dsv_id)
+        dsv_before = get_instance(dsv_id) or {}
     except KGLookupError as e:
         print(f"DEBUG could not read the specimens of the dataset version before replacing them: {e}",
               file=sys.stderr)
         dsv_before = None
-    attach_result = KG_patch(dsv_id, {"studiedSpecimen": specimen_list}, space=dsv_space)
-    results.append({"attachSpecimen": attach_result})
-    if "error" not in attach_result:
-        unlinked_report.extend(specimens_unlinked_from_dsv(dsv_before, specimen_list))
-    print(
-        f"DEBUG attached {len(specimen_list)} specimen to DatasetVersion", file=sys.stderr)
+    if dsv_before is None and (refused_specimens or specimen_unknown_failure):
+        # the links of the specimens that were not written cannot be kept without knowing them
+        results.append({"attachSpecimen": {
+            "error": "The specimens of the dataset version were not updated: some specimens of the form were "
+                     "not written, and the dataset version could not be read to keep their links. "
+                     "Please retry the submission.",
+            "skipped": True,
+        }})
+    else:
+        before_specimens = [uuid_of(link["@id"]) for link in as_list((dsv_before or {}).get(V + "studiedSpecimen"))
+                            if isinstance(link, dict) and link.get("@id")]
+        links, kept = studied_specimen_links(before_specimens, written_specimens)
+        attach_result = KG_patch(dsv_id, {"studiedSpecimen": [{"@id": KG_PREFIX + u} for u in links]},
+                                 space=dsv_space)
+        results.append({"attachSpecimen": attach_result})
+        if kept:
+            results.append({"keptSpecimenLinks": {
+                "kept": [KG_PREFIX + u for u in kept],
+                "note": "These specimens were not written, so the dataset version keeps its links to them.",
+            }})
+        if "error" not in attach_result:
+            unlinked_report.extend(specimens_unlinked_from_dsv(before_specimens, set(links)))
+        print(f"DEBUG attached {len(links)} specimen to DatasetVersion ({len(kept)} kept)", file=sys.stderr)
 
 # ── done ──────────────────────────────────────────────────────────────────────
 
@@ -2358,6 +2474,7 @@ if failures:
           file=sys.stderr)
 print(json.dumps({"results": results,
                   "unlinked": unlinked_report,
+                  "writtenEntries": written_entries,
                   "partial": bool(failures),
                   "failures": failures,
                   "written": _writes["ok"],
