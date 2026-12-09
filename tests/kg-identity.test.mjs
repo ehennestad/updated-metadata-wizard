@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { withoutKgIdentity, hasKgEntries, removalWarning, describeUnlinked } from '../src/components/kgIdentity.js'
+import { withoutKgIdentity, hasKgEntries, removalWarning, describeUnlinked, applyWrittenIdentities } from '../src/components/kgIdentity.js'
 
 const K = (n) => `https://kg.ebrains.eu/api/instances/${n}`
 const loadedGroup = {
@@ -48,4 +48,44 @@ test('the unlinked entries of the upload become one line each', () => {
     `${K('b')} (Subject): unlinked from the dataset version`,
   ])
   assert.deepEqual(describeUnlinked(undefined), [])
+})
+
+test('applyWrittenIdentities: each entry takes the instance it was written to, nested entries included', () => {
+  const KG = 'https://kg.ebrains.eu/api/instances/'
+  const form = {
+    subjects: [{ id: 1, subjectID: 'a', states: [{ id: 11 }, { id: 12 }] }, { id: 2, subjectID: 'not written', states: [{ id: 21 }] }],
+    subjectGroups: [{ id: 3, name: 'G', groupState: { ageMin: '3' }, subjects: [{ id: 4, subjectID: 'member', states: [{ id: 41 }] }] }],
+    tissueSamples: [],
+    tissueCollections: [{ id: 5, collectionID: 'C', collectionState: {}, samples: [{ id: 6, sampleID: 'C-1', states: [{ id: 61 }] }] }],
+  }
+  const written = [
+    { entry: 1, kind: 'subject', kgId: KG + 's1', states: [{ entry: 11, kgId: KG + 'st11', lookupLabel: 'a_state1' }, { entry: 12, kgId: KG + 'st12', lookupLabel: 'a_state2' }] },
+    { entry: 4, kind: 'subject', kgId: KG + 's4', states: [{ entry: 41, kgId: KG + 'st41', lookupLabel: 'member_state1' }] },
+    { entry: 3, kind: 'group', kgId: KG + 'g3', states: [{ entry: null, kgId: KG + 'gs3', lookupLabel: 'G_state' }] },
+    { entry: '6', kind: 'tissueSample', kgId: KG + 't6', states: [{ entry: '61', kgId: KG + 'ts61', lookupLabel: 'C-1_state1' }] },
+    { entry: 5, kind: 'collection', kgId: KG + 'c5', states: [] },
+    { entry: 2, kind: 'tissueSample', kgId: KG + 'wrong kind', states: [] },
+  ]
+  const out = applyWrittenIdentities(form, written)
+  const [a, notWritten] = out.subjects
+  assert.equal(a.kgId, KG + 's1')
+  assert.deepEqual(a.loadedStates, [{ kgId: KG + 'st11', lookupLabel: 'a_state1' }, { kgId: KG + 'st12', lookupLabel: 'a_state2' }])
+  assert.deepEqual(a.states.map(st => [st.id, st.kgId, st.lookupLabel]), [[11, KG + 'st11', 'a_state1'], [12, KG + 'st12', 'a_state2']])
+  assert.equal(notWritten, form.subjects[1], 'an entry that was not written is left as it is')
+  const [group] = out.subjectGroups
+  assert.equal(group.kgId, KG + 'g3')
+  assert.deepEqual(group.groupState, { ageMin: '3', kgId: KG + 'gs3', lookupLabel: 'G_state' })
+  assert.equal(group.subjects[0].kgId, KG + 's4')
+  const [collection] = out.tissueCollections
+  assert.equal(collection.kgId, KG + 'c5')
+  assert.deepEqual(collection.collectionState, {})
+  assert.equal(collection.samples[0].kgId, KG + 't6')
+  assert.equal(collection.samples[0].states[0].lookupLabel, 'C-1_state1')
+  assert.equal(form.subjects[0].kgId, undefined, 'the form passed in is not changed')
+})
+
+test('applyWrittenIdentities: without written entries the form is returned as it is', () => {
+  const form = { subjects: [{ id: 1 }] }
+  assert.equal(applyWrittenIdentities(form, []), form)
+  assert.equal(applyWrittenIdentities(form, undefined), form)
 })

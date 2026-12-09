@@ -51,3 +51,56 @@ export function removalWarning(kind, owner = '') {
 export function describeUnlinked(unlinked = []) {
   return (unlinked || []).map(u => `${u.label || u.id} (${u.type || 'instance'}): unlinked from the ${u.unlinkedFrom}`)
 }
+
+// After a submission: the form takes over the KG instance each entry was written to (the "writtenEntries" list of
+// python_upload_json.py's output) as its kgId, and the states written with it as its loadedStates. A second
+// submission from the same form then writes to the same instances, and a time point removed in between is unlinked.
+// Entries are matched by kind and local id; an entry that is not in the list is left as it is.
+export function applyWrittenIdentities(subjectMetadata, writtenEntries = []) {
+  if (!subjectMetadata || !(writtenEntries || []).length) return subjectMetadata
+  const byEntry = new Map(writtenEntries.map(w => [`${w.kind}:${String(w.entry)}`, w]))
+  const loadedStates = (w) => (w.states || []).map(({ kgId, lookupLabel }) => ({ kgId, lookupLabel }))
+  const withStates = (entry, w) => {
+    const byState = new Map((w.states || []).filter(st => st.entry != null).map(st => [String(st.entry), st]))
+    return {
+      ...entry,
+      kgId: w.kgId,
+      loadedStates: loadedStates(w),
+      states: (entry.states || []).map(st => {
+        const written = byState.get(String(st.id))
+        return written ? { ...st, kgId: written.kgId, lookupLabel: written.lookupLabel } : st
+      }),
+    }
+  }
+  const withSingleState = (entry, w, stateKey) => {
+    const written = (w.states || [])[0]
+    return {
+      ...entry,
+      kgId: w.kgId,
+      loadedStates: loadedStates(w),
+      ...(written ? { [stateKey]: { ...(entry[stateKey] || {}), kgId: written.kgId, lookupLabel: written.lookupLabel } } : {}),
+    }
+  }
+  const apply = (kind, entry, update) => {
+    const w = byEntry.get(`${kind}:${String(entry?.id)}`)
+    return w ? update(entry, w) : entry
+  }
+  const subject = (s) => apply('subject', s, withStates)
+  const sample = (s) => apply('tissueSample', s, withStates)
+  const out = { ...subjectMetadata }
+  if (out.subjects) out.subjects = out.subjects.map(subject)
+  if (out.subjectGroups) {
+    out.subjectGroups = out.subjectGroups.map(g => ({
+      ...apply('group', g, (e, w) => withSingleState(e, w, 'groupState')),
+      subjects: (g.subjects || []).map(subject),
+    }))
+  }
+  if (out.tissueSamples) out.tissueSamples = out.tissueSamples.map(sample)
+  if (out.tissueCollections) {
+    out.tissueCollections = out.tissueCollections.map(c => ({
+      ...apply('collection', c, (e, w) => withSingleState(e, w, 'collectionState')),
+      samples: (c.samples || []).map(sample),
+    }))
+  }
+  return out
+}
