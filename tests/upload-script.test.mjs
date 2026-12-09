@@ -33,7 +33,7 @@ const kgInstance = (n, type, props = {}) => ({
 
 // Runs the script on `form` (the wizard's form data) with `instances` already in the KG.
 // Returns the script's JSON output, the write requests it sent, and the instances the KG holds afterwards.
-function runUpload({ form, instances = [] }) {
+function runUpload({ form, instances = [], goneOnPatch = [] }) {
   const dir = mkdtempSync(path.join(tmpdir(), 'upload-script-'))
   try {
     const statePath = path.join(dir, 'state.json')
@@ -46,6 +46,7 @@ function runUpload({ form, instances = [] }) {
         ...instances,
       ],
       neighbors: { [DSV]: { inbound: [{ id: DATASET, types: [T + 'Dataset'] }] } },
+      goneOnPatch,
     }))
     writeFileSync(formPath, JSON.stringify({ datasetVersionId: DSV, ...form }))
     const run = spawnSync(PYTHON, [SCRIPT, TOKEN, formPath], {
@@ -118,5 +119,45 @@ test('an existing subject group, tissue sample collection and their states keep 
     assert.ok(patch, `instance ${n} is patched`)
     assert.ok(!(V + 'internalIdentifier' in patch.body), `instance ${n} is patched without internalIdentifier`)
     assert.equal(byId[uuid(n)][V + 'internalIdentifier'], kept)
+  }
+})
+
+test('a new subject group, collection and their states get the lookup label as internalIdentifier', { skip: noPython }, () => {
+  const { ofType } = runUpload({
+    form: {
+      subjectMetadata: {
+        subjectGroups: [{ id: 200, name: 'G2', groupState: { ageMin: '3' }, subjects: [subjectForm('g2-a')] }],
+        tissueCollections: [{ id: 300, collectionID: 'C2', collectionState: { ageMin: '5' }, samples: [{ id: 301, sampleID: 'C2-s1', states: [{ id: 3 }] }] }],
+      },
+    },
+  })
+  for (const [type, label] of [['SubjectGroup', 'G2'], ['SubjectGroupState', 'G2_state'], ['TissueSampleCollection', 'C2'], ['TissueSampleCollectionState', 'C2_state']]) {
+    const [inst] = ofType(type)
+    assert.ok(inst, `a ${type} is created`)
+    assert.equal(inst[V + 'internalIdentifier'], label, `the new ${type} has internalIdentifier`)
+  }
+})
+
+test('an instance that is gone when it is patched is created again with internalIdentifier', { skip: noPython }, () => {
+  const { writes, byId } = runUpload({
+    form: {
+      subjectMetadata: {
+        subjects: [subjectForm('sub-01')],
+        subjectGroups: [{ id: 200, name: 'G1', subjects: [] }],
+        tissueCollections: [{ id: 300, collectionID: 'C1', samples: [] }],
+      },
+    },
+    instances: [
+      kgInstance(1, 'Subject', { lookupLabel: 'sub-01' }),
+      kgInstance(10, 'SubjectGroup', { lookupLabel: 'G1' }),
+      kgInstance(20, 'TissueSampleCollection', { lookupLabel: 'C1' }),
+    ],
+    goneOnPatch: [uuid(1), uuid(10), uuid(20)],
+  })
+  for (const [n, label] of [[1, 'sub-01'], [10, 'G1'], [20, 'C1']]) {
+    const post = writes.find(w => w.method === 'POST' && w.uuid === uuid(n))
+    assert.ok(post, `instance ${n} is created after the PATCH answered 404`)
+    assert.equal(post.body[V + 'internalIdentifier'], label)
+    assert.equal(byId[uuid(n)][V + 'internalIdentifier'], label)
   }
 })

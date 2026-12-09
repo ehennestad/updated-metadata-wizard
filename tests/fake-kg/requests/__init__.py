@@ -5,9 +5,11 @@ tests/upload-script.test.mjs puts this folder first on PYTHONPATH, so `import re
 this module. Nothing is sent over the network.
 
 Environment:
-  FAKE_KG_STATE  JSON file with {"instances": [...], "neighbors": {uuid: {"inbound": [...]}}}. Each instance is
-                 stored the way the KG returns it: "@id" (a KG URL), "@type" and properties under their full
-                 openMINDS IRIs, plus the space under "space".
+  FAKE_KG_STATE  JSON file with {"instances": [...], "neighbors": {uuid: {"inbound": [...]}}, "goneOnPatch": [uuid]}.
+                 Each instance is stored the way the KG returns it: "@id" (a KG URL), "@type" and properties under
+                 their full openMINDS IRIs, plus the space under "space". An instance in "goneOnPatch" is listed and
+                 read, but deleted just before the first PATCH of it, which then answers 404 (an instance deleted
+                 by someone else while the upload runs).
   FAKE_KG_LOG    file that receives one JSON line per request: {"method", "uuid", "space", "body"}. On exit the
                  last line is {"method": "STATE", "instances": [...]} with what the fake KG holds at the end.
 
@@ -58,6 +60,7 @@ def _load_state():
         state = json.load(f)
     state.setdefault("instances", [])
     state.setdefault("neighbors", {})
+    state.setdefault("goneOnPatch", [])
     return state
 
 
@@ -131,6 +134,9 @@ def patch(url=None, headers=None, data=None, timeout=None, **kwargs):
     uuid, _, query = _parse(url)
     body = _expand(json.loads(data)) if data else {}
     _log({"method": "PATCH", "uuid": uuid, "space": query.get("space"), "body": body})
+    if uuid in _state["goneOnPatch"]:
+        _state["goneOnPatch"].remove(uuid)
+        _instances.pop(uuid, None)
     inst = _instances.get(uuid)
     if inst is None:
         return Response(404, {"error": "not found"})
