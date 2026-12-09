@@ -1361,11 +1361,23 @@ def check_state_exists(lookup_label, state_type):
     return find_instance_by_label(lookup_label, state_type)
 
 
+def node_for_patch(node):
+    """
+    The node to PATCH onto an instance that already exists: `node` without
+    internalIdentifier. A PATCH replaces every property it is sent, and the
+    internalIdentifier of an existing instance may have been set by a curator
+    or another tool to something other than the lookup label the wizard
+    builds. A new instance still gets internalIdentifier from the wizard.
+    """
+    return {k: v for k, v in node.items() if k != "internalIdentifier"}
+
+
 def post_or_patch_by_label(local_uuid, node, lookup_label, type_name):
     """
     Generic check-then-create-or-update: looks for an existing instance of
-    `type_name` with a matching lookupLabel; patches it if found, creates a
-    new one (with `local_uuid`) if genuinely not found.
+    `type_name` with a matching lookupLabel; patches it if found (keeping its
+    internalIdentifier, see node_for_patch), creates a new one (with
+    `local_uuid`) if genuinely not found.
 
     Returns (final_uuid, result_dict). final_uuid is None if the existence
     check could not be confirmed (KGLookupError) — the caller MUST treat
@@ -1385,7 +1397,7 @@ def post_or_patch_by_label(local_uuid, node, lookup_label, type_name):
         }
     if existing_id:
         existing_uuid = existing_id.split("/")[-1]
-        result = KG_patch(existing_uuid, node)
+        result = KG_patch(existing_uuid, node_for_patch(node))
         print(
             f"DEBUG updated existing {type_name} '{lookup_label}'", file=sys.stderr)
         return existing_uuid, result
@@ -1791,7 +1803,7 @@ if subject_metadata.get("subjectGroups"):
         if group_is_new:
             group_result = KG_post(group_uuid, group_node)
         else:
-            group_result = KG_patch(group_uuid, group_node)
+            group_result = KG_patch(group_uuid, node_for_patch(group_node))
         results.append({"subjectGroup": group_result})
 
         specimen_list.append({"@id": KG_PREFIX + group_uuid})
@@ -2135,7 +2147,7 @@ for collection in subject_metadata.get("tissueCollections", []):
     if collection_is_new:
         coll_result = KG_post(collection_uuid, collection_node)
     else:
-        coll_result = KG_patch(collection_uuid, collection_node)
+        coll_result = KG_patch(collection_uuid, node_for_patch(collection_node))
     results.append({"tissueSampleCollection": coll_result})
 
     specimen_list.append({"@id": KG_PREFIX + collection_uuid})
